@@ -1,0 +1,309 @@
+"""Локальная библиотека: треки, обложки, тексты, избранное, плейлисты. Без сети."""
+import base64
+import hashlib
+import json
+import re
+import time
+from pathlib import Path
+
+from PySide6.QtCore import (Property, QFileSystemWatcher, QObject, QStandardPaths,
+                            QTimer, QUrl, Signal, Slot)
+
+try:
+    import mutagen
+    from mutagen.flac import Picture
+except ImportError:  # без mutagen берём названия из имён файлов
+    mutagen = None
+
+AUDIO = {".mp3", ".flac", ".ogg", ".wav", ".m4a", ".aac", ".opus"}
+STAMP = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
+
+
+def data_dir() -> Path:
+    return Path(QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.AppDataLocation))
+
+
+def embedded_picture(audio) -> bytes | None:
+    if getattr(audio, "pictures", None):  # FLAC
+        return audio.pictures[0].data
+    tags = audio.tags
+    if not tags:
+        return None
+    if hasattr(tags, "getall"):  # MP3, WAV (ID3)
+        frames = tags.getall("APIC")
+        return frames[0].data if frames else None
+    if "covr" in tags:  # M4A
+        return bytes(tags["covr"][0])
+    if "metadata_block_picture" in tags:  # OGG, OPUS
+        return Picture(base64.b64decode(tags["metadata_block_picture"][0])).data
+    return None
+
+
+def find_cover(path: Path, audio) -> str:
+    try:
+        data = embedded_picture(audio) if audio is not None else None
+        if data:
+            target = data_dir() / "covers" / hashlib.sha1(data).hexdigest()
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            return QUrl.fromLocalFile(str(target)).toString()
+    except Exception as error:
+        print(f"Не удалось достать обложку {path}: {error}")
+    for name in ("cover.jpg", "cover.png", "folder.jpg"):
+        if (path.parent / name).is_file():
+            return QUrl.fromLocalFile(str(path.parent / name)).toString()
+    return ""
+
+
+def read_track(path: Path) -> dict:
+    title, artist, seconds, audio = path.stem, "Неизвестный исполнитель", 0, None
+    if mutagen:
+        try:
+            easy = mutagen.File(path, easy=True)
+            if easy is not None:
+                tags = easy.tags or {}
+                title = (tags.get("title") or [title])[0]
+                artist = (tags.get("artist") or [artist])[0]
+                seconds = int(getattr(easy.info, "length", 0))
+            audio = mutagen.File(path)
+            frames = audio.tags if audio is not None else None
+            if hasattr(frames, "getall"):  # у WAV нет easy-тегов, читаем ID3
+                title = frames["TIT2"].text[0] if "TIT2" in frames else title
+                artist = frames["TPE1"].text[0] if "TPE1" in frames else artist
+        except Exception as error:  # битый файл не должен ронять плеер
+            print(f"Не удалось прочитать теги {path}: {error}")
+    return {"path": str(path), "title": str(title), "artist": str(artist),
+            "duration": f"{seconds // 60}:{seconds % 60:02d}" if seconds else "",
+            "cover": find_cover(path, audio), "favorite": False}
+
+
+def parse_lyrics(text: str) -> list[dict]:
+    """LRC с метками -> строки с временем в мс; обычный текст -> time = -1."""
+    timed, plain = [], []
+    for line in text.splitlines():
+        stamps = STAMP.findall(line)
+        words = STAMP.sub("", line).strip()
+        for minutes, secs in stamps:
+            timed.append({"time": int((int(minutes) * 60 + float(secs)) * 1000),
+                          "text": words or "♪"})
+        if not stamps and words and not re.fullmatch(r"\[\w+:.*\]", words):
+            plain.append({"time": -1, "text": words})
+    return sorted(timed, key=lambda row: row["time"]) or plain
+
+
+def read_lyrics(path: str) -> list[dict]:
+    file = Path(path)
+    try:
+        lrc = file.with_suffix(".lrc")
+        if lrc.is_file():
+            raw = lrc.read_bytes()
+            try:
+                return parse_lyrics(raw.decode("utf-8-sig"))
+            except UnicodeDecodeError:
+                return parse_lyrics(raw.decode("cp1251", errors="replace"))
+        audio = mutagen.File(file) if mutagen else None
+        tags = audio.tags if audio is not None else None
+        if tags:
+            if hasattr(tags, "getall"):
+                frames = tags.getall("USLT")
+                return parse_lyrics(frames[0].text) if frames else []
+            for key in ("lyrics", "\xa9lyr"):
+                if key in tags:
+                    return parse_lyrics(str(tags[key][0]))
+    except Exception as error:
+        print(f"Не удалось прочитать текст {path}: {error}")
+    return []
+
+
+class Library(QObject):
+    changed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self._file = data_dir() / "library.json"
+        self._tracks: list[dict] = []
+        self._playlists: list[dict] = []  # {"name": str, "paths": [str]}
+        self._folders: list[str] = []   # за ними следим
+        self._removed: set[str] = set() # убранные вручную не возвращаются
+        try:
+            data = json.loads(self._file.read_text(encoding="utf-8"))
+            if isinstance(data, list):  # формат первой версии
+                data = {"tracks": data}
+            self._tracks = data.get("tracks", [])
+            self._playlists = data.get("playlists", [])
+            self._folders = data.get("folders", [])
+            self._removed = set(data.get("removed", []))
+            for i, track in enumerate(self._tracks):
+                if "cover" not in track and Path(track["path"]).is_file():
+                    fresh = read_track(Path(track["path"]))
+                    self._tracks[i] = fresh | {"favorite": track.get("favorite", False)}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, AttributeError) as error:
+            print(f"Библиотека не загружена: {error}")
+            if self._file.exists():  # сохраняем копию, чтобы не затереть
+                self._file.replace(self._file.with_suffix(".bak"))
+
+        # слежение: после изменений ждём пару секунд и пересматриваем папки
+        self._watcher = QFileSystemWatcher(self)
+        self._scan_timer = QTimer(self)
+        self._scan_timer.setSingleShot(True)
+        self._scan_timer.setInterval(2500)
+        self._scan_timer.timeout.connect(self.scan)
+        self._watcher.directoryChanged.connect(lambda _: self._scan_timer.start())
+        QTimer.singleShot(0, self.scan)
+
+    def refresh(self, path):
+        """Перечитать теги после редактирования."""
+        self._tracks = [read_track(Path(path)) | {"favorite": t["favorite"]}
+                        if t["path"] == path else t for t in self._tracks]
+        self._commit()
+
+    @Property("QVariantList", notify=changed)
+    def folders(self):
+        return list(self._folders)
+
+    @Slot(str)
+    def removeFolder(self, folder):
+        """Перестать следить. Уже добавленные треки остаются."""
+        if folder in self._folders:
+            self._folders.remove(folder)
+            if self._watcher.directories():
+                self._watcher.removePaths(self._watcher.directories())
+            self._commit()
+            self.scan()   # заново подписываемся на оставшиеся
+
+    @Slot()
+    def scan(self):
+        files, dirs, busy = [], [], False
+        for folder in map(Path, self._folders):
+            if not folder.is_dir():
+                continue
+            try:
+                dirs.append(str(folder))
+                for item in sorted(folder.rglob("*")):
+                    if item.is_dir():
+                        dirs.append(str(item))
+                    elif (item.suffix.lower() in AUDIO and ".lilytmp" not in item.name
+                          and str(item) not in self._removed):
+                        if abs(time.time() - item.stat().st_mtime) < 2:
+                            busy = True     # файл ещё копируется
+                        else:
+                            files.append(item)
+            except OSError as error:
+                print(f"Не удалось просмотреть {folder}: {error}")
+        new_dirs = [d for d in dirs if d not in self._watcher.directories()]
+        if new_dirs:
+            self._watcher.addPaths(new_dirs)
+        self._add(files)
+        if busy:
+            self._scan_timer.start()
+
+    def _watch(self, folder: Path):
+        if str(folder) not in self._folders:
+            self._folders.append(str(folder))
+            self._commit()
+
+    def _add_manual(self, paths):
+        """Пользователь добавил сам — снимаем пометку «убран»."""
+        again = self._removed & {str(p) for p in paths}
+        self._removed -= again
+        self._add(paths)
+
+    @Slot(str)
+    def removeTrack(self, path):
+        """Убрать из библиотеки. Файл на диске не трогаем."""
+        self._removed.add(path)
+        self._tracks = [t for t in self._tracks if t["path"] != path]
+        self._playlists = [dict(p, paths=[x for x in p["paths"] if x != path])
+                           for p in self._playlists]
+        self._commit()
+
+    @Property("QVariantList", notify=changed)
+    def tracks(self):
+        return self._tracks
+
+    @Property("QVariantList", notify=changed)
+    def playlists(self):
+        return self._playlists
+
+    def _commit(self):
+        try:
+            self._file.parent.mkdir(parents=True, exist_ok=True)
+            temp = self._file.with_suffix(".tmp")
+            temp.write_text(json.dumps(
+                {"tracks": self._tracks, "playlists": self._playlists,
+                 "folders": self._folders, "removed": sorted(self._removed)},
+                ensure_ascii=False), encoding="utf-8")
+            temp.replace(self._file)
+        except OSError as error:
+            print(f"Библиотека не сохранена: {error}")
+        self.changed.emit()
+
+    def _add(self, paths):
+        known = {t["path"] for t in self._tracks}
+        new = [read_track(p) for p in paths
+               if p.suffix.lower() in AUDIO and str(p) not in known]
+        if new:
+            self._tracks = self._tracks + new
+            self._commit()
+
+    @Slot("QVariantList")
+    def addFiles(self, urls):
+        self._add_manual([Path(QUrl(u).toLocalFile()) for u in urls])
+
+    @Slot(QUrl)
+    def addFolder(self, url):
+        folder = Path(url.toLocalFile())
+        if folder.is_dir():
+            self._add_manual(sorted(p for p in folder.rglob("*") if p.is_file()))
+            self._watch(folder)
+            self.scan()
+
+    @Slot("QVariantList")
+    def addDropped(self, urls):
+        found = []
+        for url in urls:
+            path = Path(QUrl(url).toLocalFile())
+            if path.is_dir():
+                found += sorted(path.rglob("*"))
+                self._watch(path)
+            else:
+                found.append(path)
+        self._add_manual([p for p in found if p.is_file()])
+        self.scan()
+
+    @Slot(str)
+    def toggleFavorite(self, path):
+        self._tracks = [dict(t, favorite=not t["favorite"]) if t["path"] == path else t
+                        for t in self._tracks]
+        self._commit()
+
+    @Slot(str)
+    def createPlaylist(self, name):
+        name = base = name.strip()
+        number = 2
+        while any(p["name"] == name for p in self._playlists):  # имена не повторяются
+            name, number = f"{base} ({number})", number + 1
+        if name:
+            self._playlists = self._playlists + [{"name": name, "paths": []}]
+            self._commit()
+
+    @Slot(int)
+    def deletePlaylist(self, index):
+        if 0 <= index < len(self._playlists):
+            self._playlists = self._playlists[:index] + self._playlists[index + 1:]
+            self._commit()
+
+    @Slot(int, str)
+    def toggleInPlaylist(self, index, path):
+        if not 0 <= index < len(self._playlists):
+            return
+        old = self._playlists[index]
+        paths = ([p for p in old["paths"] if p != path] if path in old["paths"]
+                 else old["paths"] + [path])
+        self._playlists = [dict(old, paths=paths) if i == index else p
+                           for i, p in enumerate(self._playlists)]
+        self._commit()
