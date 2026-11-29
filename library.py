@@ -119,6 +119,7 @@ def read_lyrics(path: str) -> list[dict]:
 
 class Library(QObject):
     changed = Signal()
+    checkChanged = Signal()
 
     def __init__(self):
         super().__init__()
@@ -145,6 +146,13 @@ class Library(QObject):
             print(f"Библиотека не загружена: {error}")
             if self._file.exists():  # сохраняем копию, чтобы не затереть
                 self._file.replace(self._file.with_suffix(".bak"))
+
+        self._missing: list[str] = []
+        self._queue_check: list[str] = []
+        self._done = self._total = 0
+        self._check_timer = QTimer(self)
+        self._check_timer.setInterval(30)
+        self._check_timer.timeout.connect(self._check_step)
 
         # слежение: после изменений ждём пару секунд и пересматриваем папки
         self._watcher = QFileSystemWatcher(self)
@@ -175,6 +183,49 @@ class Library(QObject):
             self._commit()
             self.scan()   # заново подписываемся на оставшиеся
 
+    @staticmethod
+    def _broken(path: str) -> bool:
+        try:
+            return Path(path).stat().st_size == 0
+        except OSError:
+            return True
+
+    @Property("QVariantList", notify=checkChanged)
+    def missing(self):
+        return self._missing
+
+    @Property(int, notify=checkChanged)
+    def checkDone(self):
+        return self._done
+
+    @Property(int, notify=checkChanged)
+    def checkTotal(self):
+        return self._total
+
+    @Slot()
+    def startCheck(self):
+        """Проверка по частям, чтобы окно не зависало и было видно прогресс."""
+        self._queue_check = [t["path"] for t in self._tracks]
+        self._total, self._done, self._missing = len(self._queue_check), 0, []
+        self.checkChanged.emit()
+        self._check_timer.start()
+
+    def _check_step(self):
+        step = max(1, self._total // 60)
+        part = self._queue_check[self._done:self._done + step]
+        self._missing = self._missing + [p for p in part if self._broken(p)]
+        self._done += len(part)
+        if self._done >= self._total:
+            self._check_timer.stop()
+        self.checkChanged.emit()
+
+    @Slot()
+    def recheck(self):
+        missing = [t["path"] for t in self._tracks if self._broken(t["path"])]
+        if missing != self._missing:
+            self._missing = missing
+            self.checkChanged.emit()
+
     @Slot()
     def scan(self):
         files, dirs, busy = [], [], False
@@ -198,6 +249,8 @@ class Library(QObject):
         if new_dirs:
             self._watcher.addPaths(new_dirs)
         self._add(files)
+        if not self._check_timer.isActive():
+            self.recheck()
         if busy:
             self._scan_timer.start()
 

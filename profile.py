@@ -63,8 +63,10 @@ class Profile(QObject):
         return True
 
     def _drop_avatar(self):
-        if self._data["avatar"]:
-            Path(QUrl(self._data["avatar"]).toLocalFile()).unlink(missing_ok=True)
+        old = Path(QUrl(self._data["avatar"]).toLocalFile())
+        # удаляем только свою копию, а не произвольный файл из данных
+        if self._data["avatar"] and old.parent == data_dir() and old.name.startswith("avatar_"):
+            old.unlink(missing_ok=True)
 
     @Slot()
     def removeAvatar(self):

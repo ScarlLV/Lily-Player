@@ -1,5 +1,6 @@
 import json
 import random
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
@@ -16,6 +17,8 @@ class Player(QObject):
     volumeChanged = Signal()
     modeChanged = Signal()
     queueChanged = Signal()
+    sleepChanged = Signal()
+    sleepFinished = Signal(bool)   # закрыть ли приложение
     problem = Signal(str, str)   # что случилось, название трека
     started = Signal()   # трек запущен заново
     lyricsChanged = Signal()
@@ -25,6 +28,11 @@ class Player(QObject):
         self._library = library
         self._path = ""
         self._resume_ms = 0
+        self._volume, self._fade = 0.7, 1.0
+        self._sleep_end, self._sleep_quit = 0.0, False
+        self._sleep_timer = QTimer(self)
+        self._sleep_timer.setInterval(250)
+        self._sleep_timer.timeout.connect(self._sleep_tick)
         self._hold = False   # редактор текста: не переключать трек в конце
         self._failed = ""    # на каком треке уже сообщили об ошибке
         self._failures = 0   # подряд: чтобы не крутиться по кругу
@@ -77,11 +85,12 @@ class Player(QObject):
 
     @Property(float, notify=volumeChanged)
     def volume(self):
-        return self._output.volume()
+        return self._volume
 
     @volume.setter
     def volume(self, value):
-        self._output.setVolume(max(0.0, min(1.0, value)))
+        self._volume = max(0.0, min(1.0, value))
+        self._output.setVolume(self._volume * self._fade)
         self.volumeChanged.emit()
 
     @Property(bool, notify=modeChanged)
@@ -92,6 +101,39 @@ class Player(QObject):
     def hold(self, value):
         self._hold = value
         self.modeChanged.emit()
+
+    @Property(int, notify=sleepChanged)
+    def sleepLeft(self):
+        """Секунд до выключения, 0 — таймер не запущен."""
+        return max(0, round(self._sleep_end - time.monotonic())) if self._sleep_end else 0
+
+    @Slot(int, bool)
+    def startSleep(self, minutes, quit_after):
+        self._sleep_quit = quit_after
+        self._sleep_end = time.monotonic() + minutes * 60 if minutes > 0 else 0.0
+        self._set_fade(1.0)
+        self._sleep_timer.start() if self._sleep_end else self._sleep_timer.stop()
+        self.sleepChanged.emit()
+
+    def _set_fade(self, value):
+        self._fade = value
+        self._output.setVolume(self._volume * value)
+
+    def _sleep_tick(self):
+        left = self._sleep_end - time.monotonic()
+        if left <= 0:
+            self._sleep_timer.stop()
+            self._sleep_end = 0.0
+            self._media.pause()
+            self._set_fade(1.0)
+            self.sleepFinished.emit(self._sleep_quit)
+        elif left < 60:   # последнюю минуту плавно тише
+            self._set_fade(left / 60)
+        self.sleepChanged.emit()
+
+    def listen(self, buffer_output):
+        """Копия звука для «живой лилии», на само воспроизведение не влияет."""
+        self._media.setAudioBufferOutput(buffer_output)
 
     def release(self, path):
         """Отпустить файл на время записи. Возвращает функцию «вернуть как было»."""
@@ -287,6 +329,7 @@ class Player(QObject):
             return
         self._failed = path
         self._failures += 1
+        QTimer.singleShot(0, self._library.recheck)
         self.problem.emit(reason, self._current().get("title", Path(path).name))
         if self._failures < max(1, len(self._queue)):
             QTimer.singleShot(1500, lambda: self._path == path and self.next())

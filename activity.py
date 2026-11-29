@@ -1,5 +1,7 @@
 """Следит за мышью и клавиатурой внутри окна — для «ночного сада»."""
-from PySide6.QtCore import Property, QEvent, QObject, QPointF, Signal
+from PySide6.QtCore import (Property, QEvent, QKeyCombination, QObject, QPointF, Qt,
+                            Signal, Slot)
+from PySide6.QtGui import QKeySequence
 
 
 class Activity(QObject):
@@ -20,6 +22,17 @@ class Activity(QObject):
         if value != self._sleeping:
             self._sleeping = value
             self.sleepingChanged.emit()
+
+    @Slot(int, int, result=str)
+    def keyName(self, key, modifiers):
+        """Нажатые клавиши -> строка вида Ctrl+Right; пусто для одних модификаторов."""
+        only_modifiers = (Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt,
+                          Qt.Key.Key_Meta, Qt.Key.Key_AltGr)
+        if key in [k.value for k in only_modifiers] or key == Qt.Key.Key_unknown.value:
+            return ""
+        mods = Qt.KeyboardModifier(modifiers) & ~Qt.KeyboardModifier.KeypadModifier
+        return QKeySequence(QKeyCombination(mods, Qt.Key(key))).toString(
+            QKeySequence.SequenceFormat.PortableText)
 
     def eventFilter(self, obj, event):
         kind = event.type()
