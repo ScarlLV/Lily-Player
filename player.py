@@ -1,4 +1,4 @@
-import json
+import sqlite3
 import random
 import time
 from pathlib import Path
@@ -6,7 +6,8 @@ from pathlib import Path
 from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
-from .library import data_dir, read_lyrics
+from .db import store
+from .library import read_lyrics
 
 
 class Player(QObject):
@@ -226,6 +227,22 @@ class Player(QObject):
             self.queueChanged.emit()
 
     @Slot(str, int)
+    def moveTo(self, path, index):
+        """Перетащили трек на место index."""
+        if path in self._queue:
+            self._queue.remove(path)
+            self._queue.insert(max(0, min(len(self._queue), index)), path)
+            self._forced = []
+            self.queueChanged.emit()
+
+    @Slot()
+    def clearUpcoming(self):
+        if self._path in self._queue:
+            del self._queue[self._queue.index(self._path) + 1:]
+            self._forced = []
+            self.queueChanged.emit()
+
+    @Slot(str, int)
     def moveInQueue(self, path, step):
         if path in self._queue:
             old = self._queue.index(path)
@@ -293,19 +310,16 @@ class Player(QObject):
         if not self._path:
             return
         try:
-            data_dir().mkdir(parents=True, exist_ok=True)
-            (data_dir() / "resume.json").write_text(json.dumps(
-                {"path": self._path, "position": self._resume_ms or self._media.position()}),
-                encoding="utf-8")
-        except OSError as error:
+            store().put("resume", {"path": self._path, "position": self._resume_ms or self._media.position()})
+        except sqlite3.Error as error:
             print(f"Место не сохранено: {error}")
 
     def restore(self):
         """Открыть прошлый трек на той же секунде, на паузе."""
         try:
-            data = json.loads((data_dir() / "resume.json").read_text(encoding="utf-8"))
+            data = store().get("resume") or {}
             path, position = data["path"], int(data["position"])
-        except (OSError, ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError):
             return
         if not Path(path).is_file() or all(t["path"] != path for t in self._library.tracks):
             return

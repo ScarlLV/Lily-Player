@@ -1,38 +1,46 @@
-# Lily — The player you need!
+# Lily — плеер который тебе нужен!
 
-## Launch (Windows, терминал VS Code)
+## Запуск (Windows, терминал VS Code)
     py -3.15 -m venv .venv
     .venv\Scripts\python -m pip install -r requirements.txt
     .venv\Scripts\python main.py
 
-## structure
-- main.py — entry point
-- lily/app.py — window initialization
-- lily/library.py — tracks, album art, lyrics, favorites, playlists
-- lily/player.py — playback, queue, shuffle, repeat
-- lily/qml/ — user interface (Theme — colors, LibraryPage, NowPage, LyricsView, PlayerBar)
+## Структура
+- main.py — точка входа
+- lily/app.py — запуск окна
+- lily/library.py — треки, обложки, тексты, избранное, плейлисты
+- lily/player.py — воспроизведение, очередь, перемешивание, повтор
+- lily/qml/ — интерфейс (Theme — цвета, LibraryPage, NowPage, LyricsView, PlayerBar)
 
-## Everything is local.
-There is no server; the application does not connect to the network.
-Album art is retrieved from file tags or from `cover.jpg`, `cover.png`, or `folder.jpg` files located in the same folder.
-Lyrics are sourced from an `.lrc` file with the same name as the track, or from file tags.
+## Всё локально
+Сервера нет, в сеть приложение не ходит.
+Обложки берутся из тегов файла или cover.jpg / cover.png / folder.jpg в папке.
+Тексты — из файла .lrc с тем же названием, что и трек, или из тегов.
 
-## Keys
-Space — pause, Ctrl+O — add files, Ctrl+←/→ — previous/next track, Esc — close lyrics.
+## Клавиши
+Пробел — пауза, Ctrl+O — добавить файлы, Ctrl+←/→ — пред./след. трек, Esc — закрыть текст.
 
-## Font
+## Шрифт
 Pirata One, лицензия SIL OFL (lily/fonts/OFL.txt).
 
-## Year in Review
-The third button from the left. Statistics are stored locally (stats.json), and the card can be saved as a PNG.
+## Итоги года
+Третья кнопка слева. Статистика копится локально (stats.json), карточку можно сохранить в PNG.
 
-## Night Garden
-Moon icon: activate now or set a period of inactivity. Music continues to play;
-any mouse movement or key press brings the player back.
+## Ночной сад
+Кнопка с луной: включить сейчас или выбрать время простоя. Музыка не прерывается,
+любое движение мыши или клавиша возвращают плеер.
 
-## Profile
-An icon under "Year in Review." Upon first launch, it only asks for your name.
+## Настройки и язык
+Кнопка настроек внизу слева. Языки: English (по умолчанию), русский, українська. Переводы в lily/qml/I18n.qml.
 
-## Editors
-«⋯» next to a track → «Tags and Cover Art» (writes to the file itself) or «Lyrics Editor»
-(use the spacebar to mark a line, Backspace to go back; the result is saved as an .lrc file next to the track, while the previous version is kept as .lrc.bak).
+## Профиль
+Значок под «Итогами года». При первом запуске спрашивается только имя.
+
+## Библиотека и очередь
+«⋯» у трека: играть следующим, убрать из библиотеки (файл не удаляется), плейлисты.
+В очереди при наведении: выше, ниже, убрать.
+Папки, добавленные кнопкой «Папка» или перетаскиванием, отслеживаются: новые треки появляются сами.
+
+## Редакторы
+«⋯» у трека → «Теги и обложка» (пишет в сам файл) или «Редактор текста»
+(пробел отмечает строку, Backspace — назад; результат в .lrc рядом с треком, старый — в .lrc.bak).

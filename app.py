@@ -8,6 +8,7 @@ from PySide6.QtQml import QQmlApplicationEngine
 
 from .activity import Activity
 from .backup import Backup, apply_pending
+from .db import Prefs
 from .editor import Editor
 from .library import Library
 from .player import Player
@@ -21,11 +22,12 @@ def run() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Lily")
     app.setOrganizationName("Lily")
-    app.setApplicationVersion("0.2.2")
+    app.setApplicationVersion("0.3.3")
     app.setWindowIcon(QIcon(str(Path(__file__).parent.parent / "assets" / "lily.ico")))
 
     app.setQuitOnLastWindowClosed(False)   # выходом управляет главное окно
     apply_pending()
+    prefs = Prefs()
     activity = Activity()
     profile = Profile()
     app.installEventFilter(activity)
@@ -52,6 +54,7 @@ def run() -> int:
     ctx.setContextProperty("stats", stats)
     ctx.setContextProperty("activity", activity)
     ctx.setContextProperty("tray", tray)
+    ctx.setContextProperty("prefs", prefs)
     ctx.setContextProperty("backup", backup)
     ctx.setContextProperty("editor", editor)
     ctx.setContextProperty("profile", profile)

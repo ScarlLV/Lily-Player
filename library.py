@@ -6,8 +6,12 @@ import re
 import time
 from pathlib import Path
 
-from PySide6.QtCore import (Property, QFileSystemWatcher, QObject, QStandardPaths,
-                            QTimer, QUrl, Signal, Slot)
+import sqlite3
+import threading
+
+from PySide6.QtCore import Property, QFileSystemWatcher, QObject, QTimer, QUrl, Signal, Slot
+
+from .db import data_dir, store
 
 try:
     import mutagen
@@ -19,9 +23,6 @@ AUDIO = {".mp3", ".flac", ".ogg", ".wav", ".m4a", ".aac", ".opus"}
 STAMP = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 
 
-def data_dir() -> Path:
-    return Path(QStandardPaths.writableLocation(
-        QStandardPaths.StandardLocation.AppDataLocation))
 
 
 def embedded_picture(audio) -> bytes | None:
@@ -117,36 +118,46 @@ def read_lyrics(path: str) -> list[dict]:
     return []
 
 
+def _stamp(path: str) -> float:
+    """Когда менялся текст: .lrc, а если его нет — сам файл."""
+    file = Path(path)
+    try:
+        return (file.with_suffix(".lrc") if file.with_suffix(".lrc").is_file() else file).stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 class Library(QObject):
     changed = Signal()
     checkChanged = Signal()
+    indexChanged = Signal()
+    _indexDone = Signal(object)
 
     def __init__(self):
         super().__init__()
-        self._file = data_dir() / "library.json"
         self._tracks: list[dict] = []
         self._playlists: list[dict] = []  # {"name": str, "paths": [str]}
         self._folders: list[str] = []   # за ними следим
         self._removed: set[str] = set() # убранные вручную не возвращаются
         try:
-            data = json.loads(self._file.read_text(encoding="utf-8"))
-            if isinstance(data, list):  # формат первой версии
-                data = {"tracks": data}
-            self._tracks = data.get("tracks", [])
-            self._playlists = data.get("playlists", [])
-            self._folders = data.get("folders", [])
-            self._removed = set(data.get("removed", []))
+            data = store().load_library()
+            self._tracks, self._playlists = data["tracks"], data["playlists"]
+            self._folders, self._removed = data["folders"], set(data["removed"])
             for i, track in enumerate(self._tracks):
-                if "cover" not in track and Path(track["path"]).is_file():
-                    fresh = read_track(Path(track["path"]))
-                    self._tracks[i] = fresh | {"favorite": track.get("favorite", False)}
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, KeyError, AttributeError) as error:
+                cover = track.get("cover")
+                gone = cover is None or (cover.startswith("file:") and not Path(QUrl(cover).toLocalFile()).is_file())
+                if gone and Path(track["path"]).is_file():   # новая база или перенос: обложки собираем заново
+                    self._tracks[i] = read_track(Path(track["path"])) | {"favorite": track.get("favorite", False)}
+        except (sqlite3.Error, ValueError, KeyError, AttributeError, TypeError) as error:
             print(f"Библиотека не загружена: {error}")
-            if self._file.exists():  # сохраняем копию, чтобы не затереть
-                self._file.replace(self._file.with_suffix(".bak"))
 
+        self._lyr: dict = {}        # путь -> (метка файла, текст песни в нижнем регистре)
+        self._indexing, self._indexed, self._index_at = False, 0, 0.0
+        try:
+            self._lyr = store().load_lyrics()
+        except sqlite3.Error as error:
+            print(f"Индекс текстов не загружен: {error}")
+        self._indexDone.connect(self._on_indexed)
         self._missing: list[str] = []
         self._queue_check: list[str] = []
         self._done = self._total = 0
@@ -282,16 +293,58 @@ class Library(QObject):
     def playlists(self):
         return self._playlists
 
+    # --- поиск по названию, исполнителю и тексту песни
+    @Property(bool, notify=indexChanged)
+    def indexing(self):
+        return self._indexing
+
+    @Property(int, notify=indexChanged)
+    def indexed(self):
+        return self._indexed   # меняется, когда индекс обновился: QML пересчитывает поиск
+
+    @Slot(str, result="QStringList")
+    def search(self, query):
+        q = query.strip().lower()
+        if not q:
+            return [t["path"] for t in self._tracks]
+        self._start_index()
+        return [t["path"] for t in self._tracks
+                if q in f'{t["title"]} {t["artist"]}'.lower() or q in self._lyr.get(t["path"], (0, ""))[1]]
+
+    def _start_index(self):
+        if self._indexing or time.monotonic() - self._index_at < 5:
+            return
+        self._index_at = time.monotonic()
+        todo = [t["path"] for t in self._tracks if self._lyr.get(t["path"], (None,))[0] != _stamp(t["path"])]
+        if todo:
+            self._indexing = True
+            self.indexChanged.emit()
+            threading.Thread(target=self._index_work, args=(todo,), daemon=True).start()
+
+    def _index_work(self, todo):   # в фоне, чтобы окно не зависало
+        found = {}
+        for path in todo:
+            try:
+                text = " ".join(line.get("text", "") for line in read_lyrics(path)).lower()
+            except Exception:
+                text = ""
+            found[path] = (_stamp(path), text)
+        self._indexDone.emit(found)
+
+    def _on_indexed(self, found):
+        self._lyr.update(found)
+        try:
+            store().save_lyrics(found)
+        except sqlite3.Error as error:
+            print(f"Индекс текстов не сохранён: {error}")
+        self._indexing = False
+        self._indexed += 1
+        self.indexChanged.emit()
+
     def _commit(self):
         try:
-            self._file.parent.mkdir(parents=True, exist_ok=True)
-            temp = self._file.with_suffix(".tmp")
-            temp.write_text(json.dumps(
-                {"tracks": self._tracks, "playlists": self._playlists,
-                 "folders": self._folders, "removed": sorted(self._removed)},
-                ensure_ascii=False), encoding="utf-8")
-            temp.replace(self._file)
-        except OSError as error:
+            store().save_library(self._tracks, self._playlists, self._folders, sorted(self._removed))
+        except sqlite3.Error as error:
             print(f"Библиотека не сохранена: {error}")
         self.changed.emit()
 

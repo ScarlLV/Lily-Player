@@ -1,5 +1,5 @@
 """Локальный профиль: имя, дата регистрации, закреплённые трек и плейлист."""
-import json
+import sqlite3
 import time
 from datetime import date
 from pathlib import Path
@@ -7,7 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import Property, QObject, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QImageReader
 
-from .library import data_dir
+from .db import data_dir, store
 
 
 class Profile(QObject):
@@ -15,15 +15,14 @@ class Profile(QObject):
 
     def __init__(self):
         super().__init__()
-        self._file = data_dir() / "profile.json"
         self._data = {"name": "", "since": "", "track": "", "playlist": "",
                       "avatar": "", "cover": 0}
-        try:
-            self._data.update(json.loads(self._file.read_text(encoding="utf-8")))
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, TypeError) as error:
-            print(f"Профиль не загружен: {error}")
+        saved = store().get("profile", {})
+        if isinstance(saved, dict):
+            self._data.update(saved)
+        avatar = self._data["avatar"]   # после переноса базы файла аватарки может не быть
+        if avatar and not Path(QUrl(avatar).toLocalFile()).is_file():
+            self._data["avatar"] = ""
 
     @Property("QVariantMap", notify=changed)
     def data(self):
@@ -32,9 +31,8 @@ class Profile(QObject):
     def _set(self, **values):
         self._data = self._data | values
         try:
-            self._file.parent.mkdir(parents=True, exist_ok=True)
-            self._file.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
-        except OSError as error:
+            store().put("profile", self._data)
+        except sqlite3.Error as error:
             print(f"Профиль не сохранён: {error}")
         self.changed.emit()
 
