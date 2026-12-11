@@ -19,6 +19,8 @@ class Player(QObject):
     modeChanged = Signal()
     queueChanged = Signal()
     sleepChanged = Signal()
+    progressChanged = Signal()
+    recentChanged = Signal()
     sleepFinished = Signal(bool)   # закрыть ли приложение
     problem = Signal(str, str)   # что случилось, название трека
     started = Signal()   # трек запущен заново
@@ -47,14 +49,135 @@ class Player(QObject):
         self._output.setVolume(0.7)
         self._media = QMediaPlayer(self)
         self._media.setAudioOutput(self._output)
-        self._media.positionChanged.connect(lambda _: self.positionChanged.emit())
+        self._progress: dict = store().get("progress", {}) or {}   # путь -> мс, -1 = дослушано
+        self._speed = float(store().get("speed", 1.0) or 1.0)
+        self._speech_now, self._last_saved, self._loading = False, 0, False
+        self._stop_after = False
+        self._loop_a = self._loop_b = -1
+        self._recent: list = store().get("recent", []) or []
+        self._media.setPlaybackRate(self._speed)
+        self._media.positionChanged.connect(self._on_position)
         self._media.durationChanged.connect(lambda _: self.durationChanged.emit())
-        self._media.playbackStateChanged.connect(lambda _: self.stateChanged.emit())
+        self._media.playbackStateChanged.connect(self._on_state)
         self._media.mediaStatusChanged.connect(self._on_status)
         self._media.errorOccurred.connect(self._on_error)
         library.changed.connect(self._prune)
+        library.changed.connect(self._refresh_kind)
         library.changed.connect(self.trackChanged)
         library.changed.connect(self.queueChanged)
+
+    # --- подкасты и аудиокниги: место, скорость, перемотка
+    def _refresh_kind(self):
+        speech = self._current().get("kind", "music") != "music"
+        if speech != self._speech_now:
+            self._speech_now = speech
+            self.trackChanged.emit()
+
+    def _on_position(self, position):
+        self.positionChanged.emit()
+        if self._loop_b > 0 and position >= self._loop_b:   # повтор отрезка A–B
+            self._media.setPosition(self._loop_a)
+            return
+        if self._speech_now and abs(position - self._last_saved) >= 10000:
+            self._save_progress()
+
+    def _on_state(self, _):
+        self.stateChanged.emit()
+        if not self.playing:
+            self._save_progress()
+
+    def _save_progress(self, finished=False):
+        if not self._path or not self._speech_now or self._loading:
+            return   # пока новый файл не открылся, позиция в плеере ещё от старого
+        position, length = self._media.position(), self._media.duration()
+        if finished or (length > 0 and position >= length - min(20000, length * 0.05)):
+            self._progress[self._path] = -1
+        elif position > 5000:
+            self._progress[self._path] = position
+        else:
+            return
+        self._last_saved = position
+        try:
+            store().put("progress", self._progress)
+        except sqlite3.Error as error:
+            print(f"Место в записи не сохранено: {error}")
+        self.progressChanged.emit()
+
+    @Property(bool, notify=modeChanged)
+    def stopAfter(self):
+        return self._stop_after
+
+    @stopAfter.setter
+    def stopAfter(self, value):
+        self._stop_after = bool(value)
+        self.modeChanged.emit()
+
+    @Property(int, notify=modeChanged)
+    def loopState(self):
+        """0 — нет, 1 — отмечено A, 2 — крутится отрезок A–B."""
+        return 0 if self._loop_a < 0 else 1 if self._loop_b < 0 else 2
+
+    @Slot()
+    def cycleLoop(self):
+        position = self._media.position()
+        if self._loop_a < 0:
+            self._loop_a = position
+        elif self._loop_b < 0:
+            if position > self._loop_a + 500:
+                self._loop_b = position
+        else:
+            self._loop_a = self._loop_b = -1
+        self.modeChanged.emit()
+
+    @Property("QVariantList", notify=recentChanged)
+    def recent(self):
+        known = {t["path"]: t for t in self._library.tracks}
+        return [known[p] for p in self._recent if p in known]
+
+    def _remember(self, path):
+        self._recent = [path] + [p for p in self._recent if p != path][:99]
+        try:
+            store().put("recent", self._recent)
+        except sqlite3.Error:
+            pass
+        self.recentChanged.emit()
+
+    @Property(bool, notify=trackChanged)
+    def speech(self):
+        return self._speech_now
+
+    @Property(int, notify=progressChanged)
+    def progressRev(self):
+        return len(self._progress) + sum(1 for v in self._progress.values() if v == -1) * 1000
+
+    @Slot(str, result=float)
+    def progressOf(self, path):
+        """Сколько прослушано: 0..1, дослушанное = 1."""
+        value = self._progress.get(path, 0)
+        if value == -1:
+            return 1.0
+        track = next((t for t in self._library.tracks if t["path"] == path), {})
+        parts = (track.get("duration") or "").split(":")
+        total = int(parts[0]) * 60 + int(parts[1]) if len(parts) == 2 and all(p.isdigit() for p in parts) else 0
+        return min(1.0, value / 1000 / total) if total and value > 0 else 0.0
+
+    @Property(float, notify=modeChanged)
+    def speed(self):
+        return self._speed
+
+    @speed.setter
+    def speed(self, value):
+        self._speed = max(0.5, min(3.0, float(value)))
+        self._media.setPlaybackRate(self._speed)
+        try:
+            store().put("speed", self._speed)
+        except sqlite3.Error:
+            pass
+        self.modeChanged.emit()
+
+    @Slot(int)
+    def skip(self, seconds):
+        self._media.setPosition(max(0, min(self._media.duration(), self._media.position() + seconds * 1000)))
 
     def _current(self) -> dict:
         return next((t for t in self._library.tracks if t["path"] == self._path), {})
@@ -176,8 +299,15 @@ class Player(QObject):
         self.modeChanged.emit()
 
     def _load(self, path):
+        self._save_progress()   # место в предыдущей записи
+        self._loading = True
+        self._loop_a = self._loop_b = -1
         self._path = path
-        self._resume_ms = 0
+        self._remember(path)
+        self._speech_now = self._current().get("kind", "music") != "music"
+        saved = self._progress.get(path, 0) if self._speech_now else 0
+        self._resume_ms = saved if saved > 0 else 0   # запись продолжится с того же места
+        self._last_saved = saved if saved > 0 else 0
         self._failed = ""
         if Path(path).is_file():
             self._media.setSource(QUrl.fromLocalFile(path))
@@ -309,8 +439,10 @@ class Player(QObject):
     def save_resume(self):
         if not self._path:
             return
+        self._save_progress()
         try:
             store().put("resume", {"path": self._path, "position": self._resume_ms or self._media.position()})
+            store().put("queue", {"paths": self._queue, "shuffle": self._shuffle, "repeat": self._repeat})
         except sqlite3.Error as error:
             print(f"Место не сохранено: {error}")
 
@@ -325,6 +457,13 @@ class Player(QObject):
             return
         self._path, self._resume_ms = path, position
         self._queue = [t["path"] for t in self._library.tracks]
+        saved = store().get("queue") or {}   # очередь и режимы, как были при закрытии
+        known = set(self._queue)
+        paths = [p for p in saved.get("paths", []) if p in known]
+        if path in paths:
+            self._queue = paths
+            self._shuffle, self._repeat = bool(saved.get("shuffle")), bool(saved.get("repeat"))
+            self.modeChanged.emit()
         self._lyrics = read_lyrics(path)
         self._media.setSource(QUrl.fromLocalFile(path))
         self.trackChanged.emit()
@@ -355,11 +494,20 @@ class Player(QObject):
             self._failures = 0
         if status == QMediaPlayer.MediaStatus.InvalidMedia and self._path:
             self._fail("Не удалось открыть трек")
+        if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            self._loading = False
         if self._resume_ms and status in (QMediaPlayer.MediaStatus.LoadedMedia,
                                           QMediaPlayer.MediaStatus.BufferedMedia):
             self._media.setPosition(self._resume_ms)
             self._resume_ms = 0
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._save_progress(True)
+            stop, self._stop_after = self._stop_after, False
+            if stop:   # «остановить после этого трека»: открываем следующий, но не играем
+                self.next()
+                self._media.pause()
+                self.modeChanged.emit()
+                return
             if self._hold:
                 return
             if self._repeat:

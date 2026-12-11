@@ -17,13 +17,14 @@ class Tray(QObject):
     showRequested = Signal()
     quitRequested = Signal()
     optionsChanged = Signal()
+    widgetRequested = Signal()
 
     def __init__(self, player, icon: QIcon):
         super().__init__()
         self._player = player
         self._action = 0
         self._notify = False
-        self._texts = ["Play", "Pause", "Next", "Previous", "Open Lily", "Quit", "Nothing playing"]
+        self._texts = ["Play", "Pause", "Next", "Previous", "Open Lily", "Quit", "Nothing playing", "Desktop widget"]
         self._icon = QSystemTrayIcon(icon, self)
         self._menu = QMenu()
         self._menu.setStyleSheet(MENU_STYLE)
@@ -35,11 +36,13 @@ class Tray(QObject):
         self._prev = self._menu.addAction("")
         self._menu.addSeparator()
         self._open = self._menu.addAction("")
+        self._widget = self._menu.addAction("")
         self._quit = self._menu.addAction("")
         self._toggle.triggered.connect(lambda: player.toggle())
         self._next.triggered.connect(lambda: player.next())
         self._prev.triggered.connect(lambda: player.previous())
         self._open.triggered.connect(self.showRequested)
+        self._widget.triggered.connect(self.widgetRequested)
         self._quit.triggered.connect(self.quitRequested)
         self._menu.aboutToShow.connect(self._refresh)
         self._icon.setContextMenu(self._menu)
@@ -86,7 +89,7 @@ class Tray(QObject):
     def setTexts(self, texts):
         """Порядок: играть, пауза, дальше, назад, открыть, выйти, ничего не играет."""
         self._texts = [str(t) for t in texts]
-        for action, i in ((self._next, 2), (self._prev, 3), (self._open, 4), (self._quit, 5)):
+        for action, i in ((self._next, 2), (self._prev, 3), (self._open, 4), (self._quit, 5), (self._widget, 7)):
             action.setText(self._texts[i])
         self._refresh()
 

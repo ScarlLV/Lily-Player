@@ -7,9 +7,11 @@ import time
 from pathlib import Path
 
 import sqlite3
+import sys
 import threading
 
-from PySide6.QtCore import Property, QFileSystemWatcher, QObject, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import Property, QDir, QFileSystemWatcher, QObject, QProcess, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 
 from .db import data_dir, store
 
@@ -19,7 +21,8 @@ try:
 except ImportError:  # без mutagen берём названия из имён файлов
     mutagen = None
 
-AUDIO = {".mp3", ".flac", ".ogg", ".wav", ".m4a", ".aac", ".opus"}
+AUDIO = {".mp3", ".flac", ".ogg", ".wav", ".m4a", ".m4b", ".aac", ".opus"}
+KINDS = ("music", "podcast", "book")   # музыка, подкаст, аудиокнига
 STAMP = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 
 
@@ -60,6 +63,7 @@ def find_cover(path: Path, audio) -> str:
 
 def read_track(path: Path) -> dict:
     title, artist, seconds, audio = path.stem, "Неизвестный исполнитель", 0, None
+    genre = ""
     if mutagen:
         try:
             easy = mutagen.File(path, easy=True)
@@ -68,6 +72,7 @@ def read_track(path: Path) -> dict:
                 title = (tags.get("title") or [title])[0]
                 artist = (tags.get("artist") or [artist])[0]
                 seconds = int(getattr(easy.info, "length", 0))
+                genre = str((tags.get("genre") or [""])[0]).lower()
             audio = mutagen.File(path)
             frames = audio.tags if audio is not None else None
             if hasattr(frames, "getall"):  # у WAV нет easy-тегов, читаем ID3
@@ -75,9 +80,17 @@ def read_track(path: Path) -> dict:
                 artist = frames["TPE1"].text[0] if "TPE1" in frames else artist
         except Exception as error:  # битый файл не должен ронять плеер
             print(f"Не удалось прочитать теги {path}: {error}")
-    return {"path": str(path), "title": str(title), "artist": str(artist),
+    # речь определяем по расширению .m4b и жанру, остальное можно поменять в меню трека
+    kind = "book" if path.suffix.lower() == ".m4b" or any(w in genre for w in ("audiobook", "audio book", "аудиокниг")) \
+        else "podcast" if any(w in genre for w in ("podcast", "подкаст")) else "music"
+    return {"path": str(path), "title": str(title), "artist": str(artist), "kind": kind,
             "duration": f"{seconds // 60}:{seconds % 60:02d}" if seconds else "",
             "cover": find_cover(path, audio), "favorite": False}
+
+
+def _merge(old: dict, new: dict) -> dict:
+    """Перечитанные теги, но избранное и выбранный тип остаются."""
+    return new | {"favorite": old.get("favorite", False), "kind": old.get("kind", new["kind"])}
 
 
 def parse_lyrics(text: str) -> list[dict]:
@@ -147,7 +160,7 @@ class Library(QObject):
                 cover = track.get("cover")
                 gone = cover is None or (cover.startswith("file:") and not Path(QUrl(cover).toLocalFile()).is_file())
                 if gone and Path(track["path"]).is_file():   # новая база или перенос: обложки собираем заново
-                    self._tracks[i] = read_track(Path(track["path"])) | {"favorite": track.get("favorite", False)}
+                    self._tracks[i] = _merge(track, read_track(Path(track["path"])))
         except (sqlite3.Error, ValueError, KeyError, AttributeError, TypeError) as error:
             print(f"Библиотека не загружена: {error}")
 
@@ -176,7 +189,7 @@ class Library(QObject):
 
     def refresh(self, path):
         """Перечитать теги после редактирования."""
-        self._tracks = [read_track(Path(path)) | {"favorite": t["favorite"]}
+        self._tracks = [_merge(t, read_track(Path(path)))
                         if t["path"] == path else t for t in self._tracks]
         self._commit()
 
@@ -382,6 +395,21 @@ class Library(QObject):
         self.scan()
 
     @Slot(str)
+    def reveal(self, path):
+        """Показать файл в проводнике."""
+        file = Path(path)
+        if sys.platform == "win32":
+            QProcess.startDetached("explorer", [f"/select,{QDir.toNativeSeparators(str(file))}"])
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(file.parent)))
+
+    @Slot(str, str)
+    def setKind(self, path, kind):
+        if kind in KINDS:
+            self._tracks = [dict(t, kind=kind) if t["path"] == path else t for t in self._tracks]
+            self._commit()
+
+    @Slot(str)
     def toggleFavorite(self, path):
         self._tracks = [dict(t, favorite=not t["favorite"]) if t["path"] == path else t
                         for t in self._tracks]
@@ -396,6 +424,75 @@ class Library(QObject):
         if name:
             self._playlists = self._playlists + [{"name": name, "paths": []}]
             self._commit()
+
+    @Slot(int, QUrl, result=bool)
+    def exportPlaylist(self, index, url):
+        """Плейлист в .m3u8: откроется в других плеерах."""
+        if not 0 <= index < len(self._playlists):
+            return False
+        known = {t["path"]: t for t in self._tracks}
+        lines = ["#EXTM3U"]
+        for path in self._playlists[index]["paths"]:
+            if path in known:
+                t = known[path]
+                parts = (t.get("duration") or "").split(":")
+                secs = int(parts[0]) * 60 + int(parts[1]) if len(parts) == 2 and all(x.isdigit() for x in parts) else -1
+                lines += [f'#EXTINF:{secs},{t["artist"]} - {t["title"]}', path]
+        try:
+            Path(url.toLocalFile()).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return True
+        except OSError:
+            return False
+
+    @Slot(QUrl, result=int)
+    def importPlaylist(self, url):
+        """Плейлист из .m3u/.m3u8: найденные файлы добавляются в библиотеку. Возвращает число треков."""
+        file = Path(url.toLocalFile())
+        try:
+            raw = file.read_bytes()
+        except OSError:
+            return -1
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("cp1251", errors="replace")
+        found = []
+        for line in text.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                p = Path(line)
+                p = p if p.is_absolute() else file.parent / p
+                if p.suffix.lower() in AUDIO and p.is_file() and p not in found:
+                    found.append(p)
+        if not found:
+            return 0
+        self._add_manual(found)
+        self.createPlaylist(file.stem)
+        known = {t["path"] for t in self._tracks}
+        self._playlists[-1]["paths"] = [str(p) for p in found if str(p) in known]
+        self._commit()
+        return len(self._playlists[-1]["paths"])
+
+    @Slot(int, str)
+    def renamePlaylist(self, index, name):
+        name = name.strip()
+        if 0 <= index < len(self._playlists) and name and not any(
+                p["name"] == name for i, p in enumerate(self._playlists) if i != index):
+            self._playlists = [dict(p, name=name) if i == index else p for i, p in enumerate(self._playlists)]
+            self._commit()
+
+    @Slot(result=int)
+    def removeMissing(self):
+        """Убрать из библиотеки всё, что не нашлось при проверке (файлы на диске не трогаем)."""
+        gone = {p for p in self._missing if not Path(p).is_file() or self._broken(p)}
+        for path in gone:
+            self._removed.add(path)
+        self._tracks = [t for t in self._tracks if t["path"] not in gone]
+        self._playlists = [dict(p, paths=[x for x in p["paths"] if x not in gone]) for p in self._playlists]
+        self._missing = [p for p in self._missing if p not in gone]
+        self._commit()
+        self.checkChanged.emit()
+        return len(gone)
 
     @Slot(int)
     def deletePlaylist(self, index):

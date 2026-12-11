@@ -12,7 +12,8 @@ DEFAULTS = {
     "vinyl": False, "lily": False,
     "closeToTray": True, "startInTray": False, "trayNotify": False,
     "trayClick": 0,          # 0 мини-плеер, 1 окно, 2 пауза
-    "miniAutoHide": True,
+    "miniAutoHide": True, "sortMode": 0,
+    "widget": False, "widgetTop": False, "widgetX": -1, "widgetY": -1,
 }
 OLD_JSON = ("library", "stats", "profile", "resume")
 

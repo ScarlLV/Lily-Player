@@ -22,7 +22,7 @@ def run() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Lily")
     app.setOrganizationName("Lily")
-    app.setApplicationVersion("0.3.3")
+    app.setApplicationVersion("4.4.1")
     app.setWindowIcon(QIcon(str(Path(__file__).parent.parent / "assets" / "lily.ico")))
 
     app.setQuitOnLastWindowClosed(False)   # выходом управляет главное окно

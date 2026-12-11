@@ -112,7 +112,7 @@ class Stats(QObject):
             if year and name != year:
                 continue
             for path, row in data.get("tracks", {}).items():
-                item = tracks.setdefault(path, {"title": row["title"], "artist": row["artist"], "plays": 0, "seconds": 0})
+                item = tracks.setdefault(path, {"path": path, "title": row["title"], "artist": row["artist"], "plays": 0, "seconds": 0})
                 item["plays"] += row["plays"]
                 item["seconds"] += row["seconds"]
         artists: dict = {}
